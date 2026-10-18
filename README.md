@@ -411,14 +411,13 @@ Private / Personal Use
 ## 打包（NSIS 安装包）
 
 ```powershell
-cargo tauri build          # 产物在 src-tauri/target/release/bundle/nsis/
-# 或（装了 @tauri-apps/cli 时）
-npm run tauri -- build
+npm run tauri -- build   # 已验证；产物在 src-tauri/target/release/bundle/nsis/
+# （或装了 cargo-tauri CLI 时）cargo tauri build
 ```
 
 - 产物为 NSIS 安装包；`--no-bundle` 只编译单 exe（`src-tauri\target\release\ai-girlfriend.exe`）。
 - Rust 壳体积极小（数 MB），页面资源与 three.js 由 `app://` 协议在运行时从**安装目录**读取——安装包需随附仓库的 renderer/heart/assets/prompts/node_modules/config（bundle 配置见 `src-tauri/tauri.conf.json`，同机安装版形态）。
-- 语音/对话后端仍走本机 Python（`.venv` + GPT-SoVITS），用户密钥 `config/user.json` 与聊天记录绝不进包。
+- 语音/对话后端仍走本机 Python（`.venv` + GPT-SoVITS），用户密钥 `config/user.json` 与聊天记录绝不进包。安装目录不含 `.venv`，安装版需本机已有后端（先跑一次 `scripts\启动AI女友.bat`，或 8765 端口已有监听即自动复用）。
 - 原 electron-builder 打包方案封存在 `electron` 分支。
 
 ## 分支说明
