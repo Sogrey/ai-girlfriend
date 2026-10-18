@@ -17,6 +17,16 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
-    "icon": ["icons/icon.png"]
+    "icon": ["icons/icon.ico", "icons/icon.png"],
+    "resources": {
+      "../renderer": "renderer",
+      "../heart": "heart",
+      "../assets": "assets",
+      "../prompts": "prompts",
+      "../backend": "backend",
+      "../node_modules/three": "node_modules/three",
+      "../node_modules/@pixiv/three-vrm": "node_modules/@pixiv/three-vrm",
+      "../config/config.json": "config/config.json"
+    }
   }
 }

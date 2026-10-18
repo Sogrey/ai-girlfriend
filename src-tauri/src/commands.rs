@@ -259,12 +259,26 @@ pub fn set_launch_at_startup(app: AppHandle, enabled: bool) -> Result<bool, Stri
 
 #[tauri::command]
 pub fn open_devtools(app: AppHandle) {
+    // Cargo enables the tauri `devtools` feature, so this ALSO works in
+    // release builds (Electron parity — the old #[cfg] gate contradicted
+    // the feature flag)
     if let Some(win) = main_window(&app) {
-        // DevTools only ship in debug builds (tauri debug feature)
-        #[cfg(debug_assertions)]
         win.open_devtools();
-        #[cfg(not(debug_assertions))]
-        let _ = &win;
+    }
+}
+
+// ---------------- renderer console forwarding (M3) ----------------
+
+/// Electron's console-message → stdout forwarding parity. The bridge hooks
+/// console.log/warn/error and pipes them here; they land on the shell's
+/// stdout prefixed [renderer.*] exactly like the Electron version, keeping
+/// the boot-log debugging workflow (and the .bat console) meaningful.
+#[tauri::command]
+pub fn console_log(level: String, msg: String) {
+    match level.as_str() {
+        "error" => println!("[renderer] [error] {}", msg),
+        "warn" => println!("[renderer] [warn] {}", msg),
+        _ => println!("[renderer] {}", msg),
     }
 }
 

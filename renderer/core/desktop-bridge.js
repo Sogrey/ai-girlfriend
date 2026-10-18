@@ -35,8 +35,31 @@
     summon: function () { return inv('heart_summon'); },
     setHeartHover: function (hovering) { return inv('heart_set_hover', { hovering: hovering }); },
   };
+
+  // Electron's main process forwarded renderer console messages to stdout
+  // ([renderer] ...). Pipe the same three levels to the Rust shell so the
+  // boot-log debugging workflow (and the launcher console) keeps working.
+  var nativeLog = window.__TAURI__.core.invoke.bind(null, 'console_log');
+  ['log', 'warn', 'error'].forEach(function (level) {
+    var orig = console[level] ? console[level].bind(console) : null;
+    console[level] = function () {
+      var parts = [];
+      for (var i = 0; i < arguments.length; i++) {
+        var a = arguments[i];
+        try {
+          parts.push(typeof a === 'string' ? a : JSON.stringify(a));
+        } catch (e) { parts.push(String(a)); }
+      }
+      var line = parts.join(' ');
+      if (line.length > 500) line = line.slice(0, 500) + '…';
+      try { nativeLog({ level: level, msg: line }).catch(function () {}); } catch (e) {}
+      if (orig) orig.apply(null, arguments);
+    };
+  });
+
   // Electron opened target=_blank links in the default browser; hook
-  // window.open onto the same behavior in Tauri
+  // window.open onto the same behavior in Tauri (DOM <a target=_blank>
+  // clicks are handled shell-side via on_new_window)
   var rawOpen = window.open ? window.open.bind(window) : null;
   window.open = function (url, name, features) {
     if (url && /^https?:\/\//i.test(String(url))) {

@@ -20,6 +20,7 @@
     "allow-quit-app",
     "allow-open-devtools",
     "allow-open-external",
+    "allow-console-log",
     "allow-heart-summon",
     "allow-heart-set-hover"
   ]

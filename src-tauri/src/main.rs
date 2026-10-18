@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use lazy_static::lazy_static;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::webview::{NewWindowResponse, PermissionKind, PermissionResponse};
 use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder};
 
 mod backend;
@@ -51,7 +52,21 @@ fn resolve_root() -> std::path::PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         let mut dir = exe.parent().map(|p| p.to_path_buf());
         while let Some(d) = dir {
-            if d.join("backend").join("main.py").exists() {
+            // `tauri build` copies bundle resources (backend/, renderer/, ...)
+            // next to target\release\ai-girlfriend.exe, which makes the cargo
+            // target dir LOOK like an install root — the walk would stop one
+            // level too early and never find the repo's .venv. Skip cargo
+            // target layouts (…\target\release / …\target\debug) and keep
+            // walking up to the real repo root.
+            let is_cargo_target = d
+                .file_name()
+                .map(|n| n == "release" || n == "debug")
+                .unwrap_or(false)
+                && d.parent()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n == "target")
+                    .unwrap_or(false);
+            if !is_cargo_target && d.join("backend").join("main.py").exists() {
                 return d;
             }
             dir = d.parent().map(|p| p.to_path_buf());
@@ -157,7 +172,12 @@ fn serve_app_path(rel: &str) -> tauri::http::Response<Vec<u8>> {
             .body(body.as_bytes().to_vec())
             .unwrap()
     };
-    let rel = rel.trim_start_matches('/').replace('\\', "/");
+    let rel = if rel.trim_matches('/').is_empty() {
+        // Electron parity: bare app://local/ served the renderer index
+        "renderer/index.html".to_string()
+    } else {
+        rel.trim_start_matches('/').replace('\\', "/")
+    };
     if rel.is_empty() || rel.contains("..") {
         return build(403, "Forbidden");
     }
@@ -260,7 +280,10 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 }
                 "reset" => {
                     if let Some(m) = main_window(app) {
+                        // Electron parity: reset = clamp + position + size lock
                         let _ = m.set_position(LogicalPosition::new(0.0, 0.0));
+                        let (sw, sh) = commands::primary_logical_size(app);
+                        let _ = m.set_size(LogicalSize::new(sw, sh));
                     }
                 }
                 "leave" => {
@@ -366,12 +389,33 @@ fn main() {
             commands::quit_app,
             commands::open_devtools,
             commands::open_external,
+            commands::console_log,
             commands::heart_summon,
             commands::heart_set_hover,
         ])
         .setup(|app| {
             let handle = app.handle().clone();
             let cfg = commands::load_merged_config();
+
+            // WebView2 browser args: keep wry's defaults (must be re-stated
+            // explicitly — additional_browser_args REPLACES them) + the
+            // anti-throttling trio the Electron shell relied on (hidden
+            // window GPU texture eviction -> wake-up ghost frames)
+            const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --disable-background-timer-throttling";
+
+            // http(s) links opened as DOM <a target=_blank> land in the
+            // new-window handler: route them to the default browser
+            let shell_handle = handle.clone();
+            let external_new_window = move |url: tauri::Url, _f| -> NewWindowResponse<tauri::Wry> {
+                let u = url.to_string();
+                if u.starts_with("http://") || u.starts_with("https://") {
+                    use tauri_plugin_shell::ShellExt;
+                    let _ = shell_handle
+                        .shell()
+                        .open(u, None::<tauri_plugin_shell::open::Program>);
+                }
+                NewWindowResponse::Deny
+            };
 
             // -------- main window (transparent frameless topmost, hidden until
             // the renderer reports the model is ready — see window_show cmd) ----
@@ -387,9 +431,27 @@ fn main() {
                 .minimizable(false)
                 .maximizable(false)
                 .shadow(false)
-                .skip_taskbar(true)
+                .skip_taskbar(cfg.get("window").and_then(|w| w.get("skip_taskbar")).and_then(|v| v.as_bool()).unwrap_or(true))
                 .always_on_top(true)
                 .visible(false)
+                // HTTPS presentation of the custom protocol: makes the page
+                // origin https://app.local -> a SECURE CONTEXT, which is what
+                // makes navigator.mediaDevices (mic) exist at all. Without it
+                // wry serves http://app.local and the whole voice-input
+                // pipeline dies with `mediaDevices undefined` (Electron had
+                // secure:true on its privileged scheme).
+                .use_https_scheme(true)
+                .additional_browser_args(BROWSER_ARGS)
+                .on_permission_request(|_w, kind| {
+                    // Electron setupPermissions parity: allow media, deny rest
+                    match kind {
+                        PermissionKind::Microphone | PermissionKind::Camera => {
+                            PermissionResponse::Allow
+                        }
+                        _ => PermissionResponse::Default,
+                    }
+                })
+                .on_new_window(external_new_window)
                 .build()?;
             let _ = win.set_ignore_cursor_events(true);
             // restore the remembered position (clamped so a slice always
@@ -404,6 +466,20 @@ fn main() {
             }
 
             // -------- heart window (leave-mode mini floating heart) --------
+            // SAME https scheme + permission/args stack: the heart page shares
+            // the environment; keeping the builders identical avoids
+            // divergent behaviour between the two views
+            let shell_handle2 = handle.clone();
+            let external_new_window2 = move |url: tauri::Url, _f| -> NewWindowResponse<tauri::Wry> {
+                let u = url.to_string();
+                if u.starts_with("http://") || u.starts_with("https://") {
+                    use tauri_plugin_shell::ShellExt;
+                    let _ = shell_handle2
+                        .shell()
+                        .open(u, None::<tauri_plugin_shell::open::Program>);
+                }
+                NewWindowResponse::Deny
+            };
             let hurl: tauri::Url = "app://local/heart/heart.html".parse().unwrap();
             WebviewWindowBuilder::new(&handle, "heart", WebviewUrl::External(hurl))
                 .title("AI Girlfriend Heart")
@@ -418,6 +494,13 @@ fn main() {
                 .skip_taskbar(true)
                 .always_on_top(true)
                 .visible(false)
+                .use_https_scheme(true)
+                .additional_browser_args(BROWSER_ARGS)
+                .on_permission_request(|_w, kind| match kind {
+                    PermissionKind::Microphone | PermissionKind::Camera => PermissionResponse::Allow,
+                    _ => PermissionResponse::Default,
+                })
+                .on_new_window(external_new_window2)
                 .build()?;
 
             // -------- tray --------
@@ -430,6 +513,18 @@ fn main() {
                 .unwrap_or("Control+Alt+G")
                 .to_string();
             register_hotkey(&handle, &hotkey);
+
+            // -------- launch-at-startup (Electron whenReady parity: register
+            // when the persisted config says so) ----
+            if cfg
+                .get("window")
+                .and_then(|w| w.get("launch_at_startup"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                use tauri_plugin_autostart::ManagerExt;
+                let _ = handle.autolaunch().enable();
+            }
 
             // -------- Python backend: reuse an already-running 8765 listener
             // (e.g. the Electron-era backend), else spawn managed -------

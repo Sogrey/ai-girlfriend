@@ -19,6 +19,7 @@ fn main() {
             "quit_app",
             "open_devtools",
             "open_external",
+            "console_log",
             "heart_summon",
             "heart_set_hover",
         ])),

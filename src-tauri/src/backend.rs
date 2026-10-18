@@ -17,6 +17,9 @@ use lazy_static::lazy_static;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
+
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const BACKEND_PORT: u16 = 8765;
 const START_WAIT_SECS: u32 = 40;
@@ -25,6 +28,74 @@ lazy_static! {
     /// The child WE spawned (None when the backend was reused / never started).
     static ref CHILD: Mutex<Option<Child>> = Mutex::new(None);
     static ref START_LOCK: Mutex<()> = Mutex::new(());
+    /// Windows Job Object owning the backend child (KILL_ON_JOB_CLOSE):
+    /// even if the SHELL is force-killed (task manager / crash — paths where
+    /// RunEvent::Exit never fires and kill_backend never runs), closing the
+    /// job handle on process teardown takes the whole backend tree down.
+    /// (Electron's .bat launcher achieved the same via being a separate
+    /// process that outlived a crashed electron and ran taskkill.)
+    static ref JOB: Mutex<Option<JobHandle>> = Mutex::new(None);
+}
+
+#[cfg(windows)]
+pub struct JobHandle {
+    handle: windows::Win32::Foundation::HANDLE,
+}
+
+// raw handle is just an integer; the job is only closed from this thread
+// context on process teardown — safe to move into the lazy_static
+#[cfg(windows)]
+unsafe impl Send for JobHandle {}
+
+#[cfg(windows)]
+impl Drop for JobHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn assign_job_object(child: &Child) {
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows::core::PWSTR;
+
+    let Ok(job) = (unsafe { CreateJobObjectW(None, PWSTR::null()) }) else {
+        return;
+    };
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let ok = unsafe {
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    };
+    if ok.is_err() {
+        unsafe { let _ = windows::Win32::Foundation::CloseHandle(job); }
+        return;
+    }
+    // child raw handle: std keeps it open while the Child lives
+    let proc = child.as_raw_handle();
+    let proc_h = windows::Win32::Foundation::HANDLE(proc as _);
+    let assigned = unsafe { AssignProcessToJobObject(job, proc_h) };
+    if assigned.is_ok() {
+        *JOB.lock().unwrap_or_else(|p| p.into_inner()) = Some(JobHandle { handle: job });
+    } else {
+        unsafe { let _ = windows::Win32::Foundation::CloseHandle(job); }
+    }
+}
+
+#[cfg(not(windows))]
+fn assign_job_object(_child: &Child) {
+    // unix: process groups are handled by the OS on parent death (SIGHUP)
 }
 
 fn port_open() -> bool {
@@ -62,7 +133,10 @@ pub fn ensure_backend_threaded(_app: tauri::AppHandle) {
         match cmd.spawn() {
             Ok(mut child) => {
                 let pid = child.id();
-                println!("[backend] spawned pid={} (python {})", pid, py.display());
+                // job object BEFORE the wait loop: covers force-kill windows
+                // as soon as the child exists
+                assign_job_object(&child);
+                println!("[backend] spawned pid={} (python {}) [job=kill-on-close]", pid, py.display());
                 if let Some(out) = child.stdout.take() {
                     log_reader(out, "out");
                 }
